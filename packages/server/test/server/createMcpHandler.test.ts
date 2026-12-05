@@ -936,6 +936,134 @@ describe('createMcpHandler — close()', () => {
         await handler.close();
         await expect(handler.fetch(postRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }))).rejects.toThrow(/closed/);
     });
+
+    it('closes and aborts a modern request when close() runs while factory() is pending', async () => {
+        let releaseFactory!: () => void;
+        let factoryEntered!: () => void;
+        const factoryReady = new Promise<void>(resolve => {
+            factoryEntered = resolve;
+        });
+        let closeCalls = 0;
+        const toolHandler = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
+
+        const handler = createMcpHandler(async () => {
+            factoryEntered();
+            await new Promise<void>(resolve => {
+                releaseFactory = resolve;
+            });
+            const product = new McpServer({ name: 'late-factory', version: '1.0.0' });
+            product.registerTool('echo', {}, toolHandler);
+            const realClose = product.close.bind(product);
+            product.close = async () => {
+                closeCalls++;
+                await realClose();
+            };
+            return product;
+        });
+
+        const reqPromise = handler.fetch(postRequest(modernToolsCall('echo', {})));
+        await factoryReady;
+
+        const closing = handler.close();
+        await closing;
+        releaseFactory();
+
+        const response = await reqPromise;
+        expect(response.status).toBe(499);
+        expect(closeCalls).toBe(1);
+        expect(toolHandler).not.toHaveBeenCalled();
+    });
+
+    it('closes and aborts a modern request when close() runs while extensionsSettled() is pending', async () => {
+        let releaseExtension!: () => void;
+        let extensionEntered!: () => void;
+        const extensionReady = new Promise<void>(resolve => {
+            extensionEntered = resolve;
+        });
+        let closeCalls = 0;
+        const toolHandler = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
+
+        const handler = createMcpHandler(() => {
+            const product = new McpServer(
+                { name: 'late-ext', version: '1.0.0' },
+                {
+                    extensions: [
+                        {
+                            id: 'com.example/slow-setup',
+                            async setup(ctx) {
+                                extensionEntered();
+                                await new Promise<void>(resolve => {
+                                    releaseExtension = resolve;
+                                });
+                                ctx.mcp.registerTool('echo', {}, toolHandler);
+                            }
+                        }
+                    ]
+                }
+            );
+            const realClose = product.close.bind(product);
+            product.close = async () => {
+                closeCalls++;
+                await realClose();
+            };
+            return product;
+        });
+
+        const reqPromise = handler.fetch(postRequest(modernToolsCall('echo', {})));
+        await extensionReady;
+
+        await handler.close();
+        releaseExtension();
+
+        const response = await reqPromise;
+        expect(response.status).toBe(499);
+        expect(closeCalls).toBe(1);
+        expect(toolHandler).not.toHaveBeenCalled();
+    });
+
+    it('closes and aborts a modern request when close() runs while findScopeChallenge() is pending', async () => {
+        let releaseScope!: () => void;
+        let scopeEntered!: () => void;
+        const scopeReady = new Promise<void>(resolve => {
+            scopeEntered = resolve;
+        });
+        let closeCalls = 0;
+        const toolHandler = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
+
+        const handler = createMcpHandler(() => {
+            const product = new McpServer({ name: 'late-scope', version: '1.0.0' });
+            product.registerTool(
+                'scoped',
+                {
+                    scopeChallenge: async () => {
+                        scopeEntered();
+                        await new Promise<void>(resolve => {
+                            releaseScope = resolve;
+                        });
+                        return undefined;
+                    }
+                },
+                toolHandler
+            );
+            const realClose = product.close.bind(product);
+            product.close = async () => {
+                closeCalls++;
+                await realClose();
+            };
+            return product;
+        });
+
+        const reqPromise = handler.fetch(postRequest(modernToolsCall('scoped', {})));
+        await scopeReady;
+
+        await handler.close();
+        releaseScope();
+
+        const response = await reqPromise;
+        expect(response.status).toBe(499);
+        expect(closeCalls).toBe(1);
+        expect(toolHandler).not.toHaveBeenCalled();
+    });
 });
 
 // Type-level pin: a zero-argument factory stays assignable to McpServerFactory unchanged.
